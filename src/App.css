@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+* {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  background-color: #07080a;
+  color: #f4f4f5;
+  user-select: none;
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
+
+main, aside, .gpu-layer {
+  will-change: transform, scroll-position;
+  transform: translate3d(0, 0, 0);
+}
