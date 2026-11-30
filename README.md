@@ -43,7 +43,7 @@ sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl appmenu
 
 ### 2. Clone & Run in Development Mode
 ```fish
-git clone [https://github.com/erikaitsumiexe/arch-audit-guardian.git](https://github.com/erikaitsumiexe/arch-audit-guardian.git)
+git clone [https://github.com/keqingexxe/arch-audit-guardian.git](https://github.com/keqingexxe/arch-audit-guardian.git)
 cd arch-audit-guardian
 npm install
 npm run tauri dev
