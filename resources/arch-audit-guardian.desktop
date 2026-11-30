@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Arch-Audit-Guardian
+Comment=Security Auditing and Hardening Suite for Arch Linux
+Exec=arch-audit-guardian
+Icon=arch-audit-guardian
+Terminal=false
+Type=Application
+Categories=System;Security;
+Keywords=security;audit;cve;hardening;arch;

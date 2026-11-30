@@ -61,4 +61,4 @@ makepkg -si
 
 ## 📄 Lisans
 
-**MIT Lisansı** altında dağıtılmaktadır.
+**GNU Genel Kamu Lisansı v3.0 (GPL-3.0)** altında dağıtılmaktadır.

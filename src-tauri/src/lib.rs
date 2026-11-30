@@ -1,475 +1,84 @@
-use serde::Serialize;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
+pub mod audits;
+pub mod hardening;
+pub mod models;
+pub mod persistence;
 
-#[derive(Serialize, Clone)]
-pub struct AuditItem {
-    id: String,
-    category: String,
-    title: String,
-    status: String,
-    risk: String,
-    penalty: i32,
-    description: String,
-    fix_command: Option<String>,
-}
+use models::{AuditItem, AuditReport, HardeningProfile, IgnoreList, ScanHistoryEntry};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Manager,
+};
 
-#[derive(Serialize, Clone)]
-pub struct PortInfo {
-    protocol: String,
-    port: String,
-    address: String,
-    process: String,
-    pid: Option<String>,
-}
+fn build_audit_report() -> AuditReport {
+    let ignored = persistence::load_ignore_list();
+    let prev_history = persistence::load_history();
 
-#[derive(Serialize, Clone)]
-pub struct SuidBinary {
-    path: String,
-    perm_type: String, // "SUID" veya "SGID"
-    mode: String,
-    is_unusual: bool,
-}
+    let (
+        installed_packages,
+        open_ports_all,
+        suid_all,
+        failed_logins,
+        systemd_services,
+        arch_audit_item,
+        firewall_item,
+        ssh_item,
+        shadow_item,
+        luks_item,
+        pacman_items,
+        users_items,
+        timer_enabled,
+    ) = std::thread::scope(|s| {
+        let t_pkgs = s.spawn(audits::get_installed_packages);
+        let t_ports = s.spawn(audits::get_open_ports_detailed);
+        let t_suid = s.spawn(audits::scan_suid_binaries);
+        let t_logins = s.spawn(audits::scan_failed_logins);
+        let t_systemd = s.spawn(audits::scan_systemd_security);
+        let t_cve = s.spawn(audits::check_arch_audit);
+        let t_fw = s.spawn(audits::check_firewall);
+        let t_ssh = s.spawn(audits::check_ssh);
+        let t_shadow = s.spawn(audits::check_shadow_perms);
+        let t_luks = s.spawn(audits::check_luks_encryption);
+        let t_pacman = s.spawn(audits::check_pacman_integrity);
+        let t_users = s.spawn(audits::check_users_and_sudoers);
+        let t_timer = s.spawn(persistence::get_timer_status);
 
-#[derive(Serialize, Clone)]
-pub struct FailedLoginEvent {
-    timestamp: String,
-    service: String,
-    message: String,
-}
+        (
+            t_pkgs.join().unwrap_or_default(),
+            t_ports.join().unwrap_or_default(),
+            t_suid.join().unwrap_or_default(),
+            t_logins.join().unwrap_or_default(),
+            t_systemd.join().unwrap_or_default(),
+            t_cve.join().unwrap(),
+            t_fw.join().unwrap(),
+            t_ssh.join().unwrap(),
+            t_shadow.join().unwrap(),
+            t_luks.join().unwrap(),
+            t_pacman.join().unwrap_or_default(),
+            t_users.join().unwrap_or_default(),
+            t_timer.join().unwrap_or(false),
+        )
+    });
 
-#[derive(Serialize)]
-pub struct SystemMetrics {
-    hostname: String,
-    kernel: String,
-    uptime: String,
-    memory_used_mb: u64,
-    memory_total_mb: u64,
-    total_packages: usize,
-}
+    let metrics = audits::get_system_metrics(installed_packages.len());
 
-#[derive(Serialize)]
-pub struct AuditReport {
-    score: i32,
-    metrics: SystemMetrics,
-    items: Vec<AuditItem>,
-    open_ports: Vec<PortInfo>,
-    suid_binaries: Vec<SuidBinary>,
-    failed_logins: Vec<FailedLoginEvent>,
-}
+    let open_ports: Vec<_> = open_ports_all
+        .into_iter()
+        .filter(|p| !ignored.ports.contains(&format!("{}:{}", p.protocol, p.port)))
+        .collect();
 
-fn get_system_metrics() -> SystemMetrics {
-    let hostname = fs::read_to_string("/etc/hostname")
-        .unwrap_or_else(|_| "arch-linux".into())
-        .trim()
-        .to_string();
-
-    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
-        .unwrap_or_else(|_| "Bilinmiyor".into())
-        .trim()
-        .to_string();
-
-    let uptime_secs: f64 = fs::read_to_string("/proc/uptime")
-        .unwrap_or_else(|_| "0 0".into())
-        .split_whitespace()
-        .next()
-        .unwrap_or("0")
-        .parse()
-        .unwrap_or(0.0);
-    let hours = (uptime_secs as u64) / 3600;
-    let mins = ((uptime_secs as u64) % 3600) / 60;
-    let uptime = format!("{}h {}m", hours, mins);
-
-    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mut mem_total = 0;
-    let mut mem_avail = 0;
-    for line in meminfo.lines() {
-        if line.starts_with("MemTotal:") {
-            mem_total = line.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0) / 1024;
-        } else if line.starts_with("MemAvailable:") {
-            mem_avail = line.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0) / 1024;
-        }
-    }
-
-    let total_packages = Command::new("pacman")
-        .arg("-Qq")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
-        .unwrap_or(0);
-
-    SystemMetrics {
-        hostname,
-        kernel,
-        uptime,
-        memory_used_mb: mem_total.saturating_sub(mem_avail),
-        memory_total_mb: mem_total,
-        total_packages,
-    }
-}
-
-fn scan_suid_binaries() -> Vec<SuidBinary> {
-    let standard_whitelist = [
-        "sudo", "su", "passwd", "chfn", "chsh", "newgrp", "gpasswd", "mount", "umount",
-        "pkexec", "fusermount", "fusermount3", "unix_chkpwd", "chage", "expiry", "write",
-        "wall", "crontab", "at", "ssh-keysign", "polkit-agent-helper-1", "dbus-daemon-launch-helper",
-        "Xorg.wrap", "bwrap", "chrome-sandbox", "nvidia-modprobe",
-    ];
-
-    let dirs = ["/usr/bin", "/usr/local/bin", "/usr/lib/polkit-1"];
-    let mut results = Vec::new();
-
-    for dir in dirs {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Ok(meta) = fs::symlink_metadata(&path) {
-                        let mode = meta.permissions().mode();
-                        let is_suid = (mode & 0o4000) != 0;
-                        let is_sgid = (mode & 0o2000) != 0;
-
-                        if is_suid || is_sgid {
-                            let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-                            let is_unusual = !standard_whitelist.contains(&file_name.as_ref());
-                            let perm_type = match (is_suid, is_sgid) {
-                                (true, true) => "SUID+SGID",
-                                (true, false) => "SUID",
-                                _ => "SGID",
-                            };
-
-                            results.push(SuidBinary {
-                                path: path.to_string_lossy().to_string(),
-                                perm_type: perm_type.to_string(),
-                                mode: format!("{:o}", mode & 0o7777),
-                                is_unusual,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Olağandışı olanları en üste sırala
-    results.sort_by(|a, b| b.is_unusual.cmp(&a.is_unusual));
-    results
-}
-
-fn scan_failed_logins() -> Vec<FailedLoginEvent> {
-    let output = Command::new("journalctl")
-        .args(["-S", "24 hours ago", "--no-pager", "-o", "short-iso"])
-        .output();
-
-    let mut events = Vec::new();
-    if let Ok(out) = output {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines().rev() {
-            let lower = line.to_lowercase();
-            let is_sudo_fail = lower.contains("sudo") && (lower.contains("authentication failure") || lower.contains("incorrect password"));
-            let is_ssh_fail = lower.contains("sshd") && (lower.contains("failed password") || lower.contains("invalid user") || lower.contains("authentication failure"));
-
-            if is_sudo_fail || is_ssh_fail {
-                let parts: Vec<&str> = line.splitn(3, ' ').collect();
-                if parts.len() == 3 {
-                    let time_raw = parts[0];
-                    let timestamp = if time_raw.len() >= 19 {
-                        time_raw[11..19].to_string()
-                    } else {
-                        time_raw.to_string()
-                    };
-                    let service = if is_sudo_fail { "SUDO" } else { "SSHD" };
-                    events.push(FailedLoginEvent {
-                        timestamp,
-                        service: service.to_string(),
-                        message: parts[2].to_string(),
-                    });
-                }
-            }
-            if events.len() >= 25 {
-                break;
-            }
-        }
-    }
-    events
-}
-
-fn get_open_ports_detailed() -> Vec<PortInfo> {
-    let output = Command::new("ss").args(["-tulnpH"]).output();
-    let mut list = Vec::new();
-    if let Ok(out) = output {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 5 {
-                let proto = parts[0].to_uppercase();
-                let addr = parts[4];
-                if addr.starts_with("0.0.0.0:") || addr.starts_with("[::]:") || addr.starts_with("*:") {
-                    let port = addr.rsplit(':').next().unwrap_or("").to_string();
-                    let proc_raw = if parts.len() >= 7 { parts[6] } else { "" };
-
-                    let process = if let Some(start) = proc_raw.find("((\"") {
-                        proc_raw[start + 3..].split('"').next().unwrap_or("Unknown").to_string()
-                    } else {
-                        "System / Root".to_string()
-                    };
-
-                    let pid = if let Some(pid_idx) = proc_raw.find("pid=") {
-                        let after = &proc_raw[pid_idx + 4..];
-                        let num: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                        if num.is_empty() { None } else { Some(num) }
-                    } else {
-                        None
-                    };
-
-                    if !list.iter().any(|p: &PortInfo| p.port == port && p.protocol == proto) {
-                        list.push(PortInfo {
-                            protocol: proto,
-                            port,
-                            address: addr.to_string(),
-                            process,
-                            pid,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    list
-}
-
-fn check_arch_audit() -> AuditItem {
-    let all_vulns = Command::new("arch-audit").arg("-q").output();
-    let upgradable_vulns = Command::new("arch-audit").args(["-u", "-q"]).output();
-
-    match (all_vulns, upgradable_vulns) {
-        (Ok(all_out), Ok(upg_out)) => {
-            let all_str = String::from_utf8_lossy(&all_out.stdout).trim().to_string();
-            let upg_str = String::from_utf8_lossy(&upg_out.stdout).trim().to_string();
-
-            if all_str.is_empty() {
-                AuditItem {
-                    id: "cve_check".into(),
-                    category: "packages".into(),
-                    title: "CVE Vulnerabilities (arch-audit)".into(),
-                    status: "Clean (0 CVE)".into(),
-                    risk: "SAFE".into(),
-                    penalty: 0,
-                    description: "All installed packages are patched against known CVEs.".into(),
-                    fix_command: None,
-                }
-            } else if !upg_str.is_empty() {
-                let upg_pkgs: Vec<&str> = upg_str.lines().collect();
-                let penalty = (upg_pkgs.len() as i32 * 5).min(30);
-                AuditItem {
-                    id: "cve_check".into(),
-                    category: "packages".into(),
-                    title: "Upgradable CVE Packages".into(),
-                    status: format!("{} Updates Available", upg_pkgs.len()),
-                    risk: "HIGH".into(),
-                    penalty,
-                    description: format!("Patched packages waiting update: {}", upg_pkgs.join(", ")),
-                    fix_command: Some("sudo pacman -Syu".into()),
-                }
-            } else {
-                let all_pkgs: Vec<&str> = all_str.lines().collect();
-                AuditItem {
-                    id: "cve_check".into(),
-                    category: "packages".into(),
-                    title: "Upstream Pending CVEs".into(),
-                    status: format!("{} Packages (Awaiting Patch)", all_pkgs.len()),
-                    risk: "MEDIUM".into(),
-                    penalty: 5,
-                    description: format!("Tracked packages awaiting upstream fix: {}", all_pkgs.join(", ")),
-                    fix_command: None,
-                }
-            }
-        }
-        _ => AuditItem {
-            id: "cve_check".into(),
-            category: "packages".into(),
-            title: "CVE Scanner (arch-audit)".into(),
-            status: "Not Installed".into(),
-            risk: "MEDIUM".into(),
-            penalty: 10,
-            description: "Install arch-audit to track Arch Security Tracker CVEs.".into(),
-            fix_command: Some("sudo pacman -S arch-audit".into()),
-        },
-    }
-}
-
-fn check_sysctl(
-    id: &str,
-    title: &str,
-    path: &str,
-    expected: &str,
-    penalty: i32,
-    desc: &str,
-    sysctl_key: &str,
-) -> AuditItem {
-    match fs::read_to_string(path) {
-        Ok(val) => {
-            let trimmed = val.trim();
-            if trimmed == expected {
-                AuditItem {
-                    id: id.into(),
-                    category: "kernel".into(),
-                    title: title.into(),
-                    status: format!("Hardened ({})", trimmed),
-                    risk: "SAFE".into(),
-                    penalty: 0,
-                    description: desc.into(),
-                    fix_command: None,
-                }
-            } else {
-                AuditItem {
-                    id: id.into(),
-                    category: "kernel".into(),
-                    title: title.into(),
-                    status: format!("Weak (Value: {})", trimmed),
-                    risk: "MEDIUM".into(),
-                    penalty,
-                    description: desc.into(),
-                    fix_command: Some(format!("pkexec sysctl -w {}={}", sysctl_key, expected)),
-                }
-            }
-        }
-        Err(_) => AuditItem {
-            id: id.into(),
-            category: "kernel".into(),
-            title: title.into(),
-            status: "Unsupported".into(),
-            risk: "LOW".into(),
-            penalty: 0,
-            description: "Kernel parameter not exposed on this kernel build.".into(),
-            fix_command: None,
-        },
-    }
-}
-
-fn check_firewall() -> AuditItem {
-    for srv in ["ufw", "nftables", "firewalld"] {
-        if let Ok(out) = Command::new("systemctl").args(["is-active", srv]).output() {
-            if String::from_utf8_lossy(&out.stdout).trim() == "active" {
-                return AuditItem {
-                    id: "firewall".into(),
-                    category: "network".into(),
-                    title: "Firewall Service".into(),
-                    status: format!("Active ({})", srv),
-                    risk: "SAFE".into(),
-                    penalty: 0,
-                    description: "Incoming network connections are actively filtered.".into(),
-                    fix_command: None,
-                };
-            }
-        }
-    }
-    AuditItem {
-        id: "firewall".into(),
-        category: "network".into(),
-        title: "Firewall Service".into(),
-        status: "Inactive".into(),
-        risk: "HIGH".into(),
-        penalty: 20,
-        description: "No active firewall daemon (ufw/nftables) detected.".into(),
-        fix_command: Some("pkexec systemctl enable --now ufw".into()),
-    }
-}
-
-fn check_ssh() -> AuditItem {
-    if let Ok(out) = Command::new("systemctl").args(["is-active", "sshd"]).output() {
-        if String::from_utf8_lossy(&out.stdout).trim() == "active" {
-            let conf = fs::read_to_string("/etc/ssh/sshd_config").unwrap_or_default();
-            if conf.lines().any(|l| l.trim() == "PermitRootLogin yes") {
-                return AuditItem {
-                    id: "ssh".into(),
-                    category: "system".into(),
-                    title: "SSH Daemon Configuration".into(),
-                    status: "Root Login Enabled!".into(),
-                    risk: "HIGH".into(),
-                    penalty: 20,
-                    description: "Direct root login via SSH is enabled.".into(),
-                    fix_command: Some("sudo sed -i 's/PermitRootLogin yes/PermitRootLogin no/' /etc/ssh/sshd_config".into()),
-                };
-            }
-            return AuditItem {
-                id: "ssh".into(),
-                category: "system".into(),
-                title: "SSH Daemon Configuration".into(),
-                status: "Active (Hardened)".into(),
-                risk: "SAFE".into(),
-                penalty: 0,
-                description: "SSH daemon is active with root login disabled.".into(),
-                fix_command: None,
-            };
-        }
-    }
-    AuditItem {
-        id: "ssh".into(),
-        category: "system".into(),
-        title: "SSH Daemon Configuration".into(),
-        status: "Stopped (Safe)".into(),
-        risk: "SAFE".into(),
-        penalty: 0,
-        description: "SSH service is inactive; remote SSH access is closed.".into(),
-        fix_command: None,
-    }
-}
-
-fn check_shadow_perms() -> AuditItem {
-    if let Ok(meta) = fs::metadata("/etc/shadow") {
-        let mode = meta.permissions().mode() & 0o777;
-        if mode <= 0o640 {
-            return AuditItem {
-                id: "shadow".into(),
-                category: "system".into(),
-                title: "/etc/shadow Permissions".into(),
-                status: format!("Secure ({:o})", mode),
-                risk: "SAFE".into(),
-                penalty: 0,
-                description: "Password hash storage is restricted from unprivileged users.".into(),
-                fix_command: None,
-            };
-        } else {
-            return AuditItem {
-                id: "shadow".into(),
-                category: "system".into(),
-                title: "/etc/shadow Permissions".into(),
-                status: format!("Permissive ({:o})", mode),
-                risk: "HIGH".into(),
-                penalty: 25,
-                description: "/etc/shadow has overly permissive read access!".into(),
-                fix_command: Some("pkexec chmod 600 /etc/shadow".into()),
-            };
-        }
-    }
-    AuditItem {
-        id: "shadow".into(),
-        category: "system".into(),
-        title: "/etc/shadow Permissions".into(),
-        status: "Protected".into(),
-        risk: "SAFE".into(),
-        penalty: 0,
-        description: "Protected by root permissions.".into(),
-        fix_command: None,
-    }
-}
-
-#[tauri::command]
-fn run_system_audit() -> AuditReport {
-    let metrics = get_system_metrics();
-    let open_ports = get_open_ports_detailed();
-    let suid_binaries = scan_suid_binaries();
-    let failed_logins = scan_failed_logins();
-
-    let unusual_suid_count = suid_binaries.iter().filter(|s| s.is_unusual).count();
+    let unusual_suid_count = suid_all
+        .iter()
+        .filter(|s| s.is_unusual && !ignored.suid_paths.contains(&s.path))
+        .count();
 
     let mut items = vec![
-        check_arch_audit(),
-        check_firewall(),
-        check_ssh(),
-        check_shadow_perms(),
-        check_sysctl(
+        arch_audit_item,
+        firewall_item,
+        ssh_item,
+        shadow_item,
+        luks_item,
+        audits::check_sysctl(
             "aslr",
             "ASLR (Address Space Layout Randomization)",
             "/proc/sys/kernel/randomize_va_space",
@@ -478,7 +87,7 @@ fn run_system_audit() -> AuditReport {
             "Full ASLR (2) mitigates buffer overflow memory exploits.",
             "kernel.randomize_va_space",
         ),
-        check_sysctl(
+        audits::check_sysctl(
             "dmesg",
             "Restricted Kernel Logs (dmesg_restrict)",
             "/proc/sys/kernel/dmesg_restrict",
@@ -487,7 +96,7 @@ fn run_system_audit() -> AuditReport {
             "Prevents unprivileged users from reading kernel memory pointers via dmesg.",
             "kernel.dmesg_restrict",
         ),
-        check_sysctl(
+        audits::check_sysctl(
             "kptr",
             "Kernel Pointer Hiding (kptr_restrict)",
             "/proc/sys/kernel/kptr_restrict",
@@ -496,7 +105,7 @@ fn run_system_audit() -> AuditReport {
             "Hides exposed kernel symbols in /proc/kallsyms.",
             "kernel.kptr_restrict",
         ),
-        check_sysctl(
+        audits::check_sysctl(
             "ip_forward",
             "IPv4 Packet Forwarding",
             "/proc/sys/net/ipv4/ip_forward",
@@ -505,7 +114,100 @@ fn run_system_audit() -> AuditReport {
             "Should remain disabled unless acting as a router or VPN gateway.",
             "net.ipv4.ip_forward",
         ),
+        audits::check_sysctl(
+            "unpriv_bpf",
+            "Unprivileged eBPF Restriction",
+            "/proc/sys/kernel/unprivileged_bpf_disabled",
+            "1",
+            8,
+            "Restricts unprivileged eBPF syscalls to prevent kernel info leaks.",
+            "kernel.unprivileged_bpf_disabled",
+        ),
+        audits::check_sysctl(
+            "ptrace_scope",
+            "Yama ptrace Scope",
+            "/proc/sys/kernel/yama/ptrace_scope",
+            "1",
+            8,
+            "Prevents arbitrary processes from inspecting memory of other user processes.",
+            "kernel.yama.ptrace_scope",
+        ),
+        audits::check_sysctl(
+            "rp_filter",
+            "Reverse Path Filtering (rp_filter)",
+            "/proc/sys/net/ipv4/conf/all/rp_filter",
+            "1",
+            6,
+            "Drops spoofed packets with invalid source addresses.",
+            "net.ipv4.conf.all.rp_filter",
+        ),
+        audits::check_sysctl(
+            "tcp_syncookies",
+            "TCP SYN Cookies",
+            "/proc/sys/net/ipv4/tcp_syncookies",
+            "1",
+            6,
+            "Mitigates TCP SYN flood denial-of-service attacks.",
+            "net.ipv4.tcp_syncookies",
+        ),
+        audits::check_sysctl(
+            "protected_symlinks",
+            "Protected Symlinks",
+            "/proc/sys/fs/protected_symlinks",
+            "1",
+            5,
+            "Prevents symlink-following attacks in world-writable sticky directories.",
+            "fs.protected_symlinks",
+        ),
+        audits::check_sysctl(
+            "protected_hardlinks",
+            "Protected Hardlinks",
+            "/proc/sys/fs/protected_hardlinks",
+            "1",
+            5,
+            "Prevents unauthorized hardlink creation to files not owned by the user.",
+            "fs.protected_hardlinks",
+        ),
     ];
+
+    items.extend(pacman_items);
+    items.extend(audits::check_boot_and_lsm(&installed_packages));
+    items.extend(users_items);
+
+    // Ignore expected hardware/desktop/GPU daemons (like nvidia-persistenced, gdm, NetworkManager)
+    let unsafe_systemd_count = systemd_services
+        .iter()
+        .filter(|s| !s.is_system_hardware && s.exposure >= 9.0)
+        .count();
+    if unsafe_systemd_count > 0 {
+        items.push(AuditItem {
+            id: "systemd_security".into(),
+            category: "system".into(),
+            title: "Exposed Systemd Services".into(),
+            status: format!("{} UNSAFE Services", unsafe_systemd_count),
+            status_key: "unsafe_services".into(),
+            status_arg: Some(unsafe_systemd_count.to_string()),
+            risk: "MEDIUM".into(),
+            penalty: (unsafe_systemd_count as i32).min(10),
+            description: "Non-hardware systemd units with high exposure score (>= 9.0) lack sandboxing directives.".into(),
+            fix_command: Some("systemd-analyze security <unit>".into()),
+            fix_id: None,
+        });
+    } else if !systemd_services.is_empty() {
+        items.push(AuditItem {
+            id: "systemd_security".into(),
+            category: "system".into(),
+            title: "Systemd Service Sandboxing".into(),
+            status: format!("{} Units Audited", systemd_services.len()),
+            status_key: "units_audited".into(),
+            status_arg: Some(systemd_services.len().to_string()),
+            risk: "SAFE".into(),
+            penalty: 0,
+            description: "No non-hardware systemd units are rated at critical (>= 9.0) exposure.".into(),
+            fix_command: None,
+            fix_id: None,
+        });
+    }
 
     if unusual_suid_count > 0 {
         items.push(AuditItem {
@@ -513,21 +215,27 @@ fn run_system_audit() -> AuditReport {
             category: "system".into(),
             title: "Unusual SUID/SGID Binaries".into(),
             status: format!("{} Unusual Found", unusual_suid_count),
+            status_key: "unusual_found".into(),
+            status_arg: Some(unusual_suid_count.to_string()),
             risk: "MEDIUM".into(),
             penalty: (unusual_suid_count as i32 * 4).min(16),
             description: "Non-standard binaries with SUID/SGID bit set can pose privilege escalation risks.".into(),
             fix_command: None,
+            fix_id: None,
         });
     } else {
         items.push(AuditItem {
             id: "suid_audit".into(),
             category: "system".into(),
             title: "SUID/SGID Binary Audit".into(),
-            status: format!("Clean ({} Standard)", suid_binaries.len()),
+            status: format!("Clean ({} Standard)", suid_all.len()),
+            status_key: "suid_clean".into(),
+            status_arg: Some(suid_all.len().to_string()),
             risk: "SAFE".into(),
             penalty: 0,
             description: "Only standard system binaries hold SUID/SGID privileges.".into(),
             fix_command: None,
+            fix_id: None,
         });
     }
 
@@ -540,85 +248,127 @@ fn run_system_audit() -> AuditReport {
                 category: "network".into(),
                 title: "Exposed Listening Sockets".into(),
                 status: format!("{} Open Ports", open_ports.len()),
+                status_key: "open_ports_count".into(),
+                status_arg: Some(open_ports.len().to_string()),
                 risk: "MEDIUM".into(),
                 penalty,
                 description: "Services bound to 0.0.0.0 or [::] are reachable from the local network.".into(),
                 fix_command: None,
+                fix_id: None,
             },
         );
     }
 
-    let total_penalty: i32 = items.iter().map(|i| i.penalty).sum();
+    let total_penalty: i32 = items
+        .iter()
+        .filter(|i| !ignored.audit_ids.contains(&i.id))
+        .map(|i| i.penalty)
+        .sum();
     let score = (100 - total_penalty).max(0);
+    let score_delta = prev_history.last().map(|last| score - last.score);
+
+    let high_count = items.iter().filter(|i| i.risk == "HIGH").count();
+    let medium_count = items.iter().filter(|i| i.risk == "MEDIUM").count();
+    let cve_status = items
+        .iter()
+        .find(|i| i.id == "cve_check")
+        .map(|i| i.status.clone())
+        .unwrap_or_else(|| "Unknown".into());
+
+    let history = persistence::append_history(ScanHistoryEntry {
+        timestamp: persistence::current_iso_timestamp(),
+        score,
+        high_count,
+        medium_count,
+        open_ports_count: open_ports.len(),
+        cve_status,
+    });
 
     AuditReport {
         score,
+        score_delta,
         metrics,
         items,
         open_ports,
-        suid_binaries,
+        suid_binaries: suid_all,
         failed_logins,
+        systemd_services,
+        ignored,
+        history,
+        timer_enabled,
     }
 }
 
 #[tauri::command]
-fn execute_fix(command: String) -> Result<String, String> {
-    let parts: Vec<&str> = command.split_whitespace().collect();
-    if parts.is_empty() {
-        return Err("Empty command".into());
-    }
-    let output = Command::new(parts[0])
-        .args(&parts[1..])
-        .output()
-        .map_err(|e| e.to_string())?;
+async fn run_system_audit() -> Result<AuditReport, String> {
+    tauri::async_runtime::spawn_blocking(build_audit_report)
+        .await
+        .map_err(|e| e.to_string())
+}
 
-    if output.status.success() {
-        Ok("Applied successfully.".into())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
+#[tauri::command]
+async fn execute_fix_action(fix_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || hardening::execute_fix_action(&fix_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn close_port(
+    port: String,
+    protocol: String,
+    pid: Option<String>,
+    mode: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        hardening::close_port_action(&port, &protocol, pid.as_deref(), &mode)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_hardening_profiles() -> Vec<HardeningProfile> {
+    hardening::build_hardening_profiles()
+}
+
+#[tauri::command]
+async fn apply_hardening_profile(profile_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        hardening::apply_hardening_profile_action(&profile_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rollback_hardening_sysctl() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(hardening::rollback_sysctl_action)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn toggle_ignore(kind: String, value: String) -> Result<IgnoreList, String> {
+    persistence::toggle_ignore_item(&kind, &value)
+}
+
+#[tauri::command]
+fn export_report(report: AuditReport, format: String) -> Result<String, String> {
+    match format.as_str() {
+        "markdown" => Ok(persistence::export_markdown_report(&report)),
+        "html" => Ok(persistence::export_html_report(&report)),
+        "json" => serde_json::to_string_pretty(&report).map_err(|e| e.to_string()),
+        _ => Err(format!("Unsupported format: {}", format)),
     }
 }
 
 #[tauri::command]
-fn close_port(port: String, protocol: String, pid: Option<String>, mode: String) -> Result<String, String> {
-    if !port.chars().all(|c| c.is_ascii_digit()) {
-        return Err("Invalid port".into());
-    }
-
-    if mode == "kill" {
-        if let Some(p) = pid {
-            if !p.chars().all(|c| c.is_ascii_digit()) {
-                return Err("Invalid PID".into());
-            }
-            if let Ok(out) = Command::new("kill").args(["-9", &p]).output() {
-                if out.status.success() {
-                    return Ok(format!("Process (PID: {}) terminated.", p));
-                }
-            }
-            let root_kill = Command::new("pkexec")
-                .args(["kill", "-9", &p])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if root_kill.status.success() {
-                return Ok(format!("Process (PID: {}) terminated with root privileges.", p));
-            } else {
-                return Err(String::from_utf8_lossy(&root_kill.stderr).to_string());
-            }
-        } else {
-            return Err("Hidden PID; use UFW Block instead.".into());
-        }
+fn toggle_background_monitor(enable: bool, interval_hours: Option<u32>) -> Result<String, String> {
+    if enable {
+        persistence::install_systemd_user_timer(interval_hours.unwrap_or(6))
     } else {
-        let proto_clean = protocol.to_lowercase();
-        let rule = format!("{}/{}", port, proto_clean);
-        let out = Command::new("pkexec")
-            .args(["ufw", "deny", &rule])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(format!("Port {} blocked via UFW.", rule))
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).to_string())
-        }
+        persistence::remove_systemd_user_timer()
     }
 }
 
@@ -626,7 +376,44 @@ fn close_port(port: String, protocol: String, pid: Option<String>, mode: String)
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![run_system_audit, execute_fix, close_port])
+        .setup(|app| {
+            let show_item = MenuItem::with_id(app, "show", "Open Guardian", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("Arch-Audit-Guardian")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            run_system_audit,
+            execute_fix_action,
+            close_port,
+            get_hardening_profiles,
+            apply_hardening_profile,
+            rollback_hardening_sysctl,
+            toggle_ignore,
+            export_report,
+            toggle_background_monitor
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -981,3 +981,104 @@ export const translations: Record<Lang, TranslationSchema> = {
     },
   },
 };
+
+export interface ExtraTranslations {
+  navServices: string;
+  navHardening: string;
+  navHistory: string;
+  ignoreBtn: string;
+  unignoreBtn: string;
+  ignoredBadge: string;
+  applyProfile: string;
+  applying: string;
+  rollbackSysctl: string;
+  profilesHeader: string;
+  profilesDesc: string;
+  diffCurrent: string;
+  diffTarget: string;
+  systemdHeader: string;
+  colUnit: string;
+  colExposure: string;
+  colPredicate: string;
+  historyHeader: string;
+  bgMonitorTitle: string;
+  bgMonitorDesc: string;
+  bgMonitorActive: string;
+  bgMonitorInactive: string;
+  bgMonitorToggleOn: string;
+  bgMonitorToggleOff: string;
+  exportJson: string;
+  exportMd: string;
+  exportHtml: string;
+  firewallLabel: string;
+  scoreTrend: string;
+}
+
+const extraEn: ExtraTranslations = {
+  navServices: "Systemd Services",
+  navHardening: "Hardening Profiles",
+  navHistory: "History & Monitor",
+  ignoreBtn: "Ignore",
+  unignoreBtn: "Restore",
+  ignoredBadge: "IGNORED",
+  applyProfile: "Apply Profile",
+  applying: "Applying...",
+  rollbackSysctl: "Rollback Sysctl Config",
+  profilesHeader: "Kernel & Network Hardening Profiles",
+  profilesDesc: "Preview sysctl changes and apply persistent rules to /etc/sysctl.d/99-arch-audit-guardian.conf.",
+  diffCurrent: "Current",
+  diffTarget: "Target",
+  systemdHeader: "Systemd Service Sandbox Exposure",
+  colUnit: "Unit",
+  colExposure: "Exposure",
+  colPredicate: "Predicate",
+  historyHeader: "Scan History & Score Trend",
+  bgMonitorTitle: "Background CVE Monitor (systemd --user)",
+  bgMonitorDesc: "Periodically runs arch-audit in the background and sends desktop notifications for upgradable CVEs.",
+  bgMonitorActive: "Active (Every 6h)",
+  bgMonitorInactive: "Inactive",
+  bgMonitorToggleOn: "Enable Monitor",
+  bgMonitorToggleOff: "Disable Monitor",
+  exportJson: "JSON",
+  exportMd: "Markdown",
+  exportHtml: "HTML",
+  firewallLabel: "Firewall",
+  scoreTrend: "from last scan",
+};
+
+const extraTr: ExtraTranslations = {
+  navServices: "Systemd Servisleri",
+  navHardening: "Sıkılaştırma Profilleri",
+  navHistory: "Geçmiş & İzleme",
+  ignoreBtn: "Yoksay",
+  unignoreBtn: "Geri Al",
+  ignoredBadge: "YOKSAYILDI",
+  applyProfile: "Profili Uygula",
+  applying: "Uygulanıyor...",
+  rollbackSysctl: "Sysctl Ayarlarını Geri Al",
+  profilesHeader: "Çekirdek & Ağ Sıkılaştırma Profilleri",
+  profilesDesc: "Değişiklikleri önizleyin ve /etc/sysctl.d/99-arch-audit-guardian.conf dosyasına kalıcı olarak uygulayın.",
+  diffCurrent: "Mevcut",
+  diffTarget: "Hedef",
+  systemdHeader: "Systemd Servis Sandbox Analizi",
+  colUnit: "Servis (Unit)",
+  colExposure: "Maruziyet",
+  colPredicate: "Durum",
+  historyHeader: "Tarama Geçmişi ve Skor Eğilimi",
+  bgMonitorTitle: "Arka Plan CVE İzleyicisi (systemd --user)",
+  bgMonitorDesc: "Arka planda periyodik olarak arch-audit çalıştırır ve güncellenebilir CVE bulunduğunda masaüstü bildirimi gönderir.",
+  bgMonitorActive: "Aktif (6 saatte bir)",
+  bgMonitorInactive: "Pasif",
+  bgMonitorToggleOn: "İzleyiciyi Etkinleştir",
+  bgMonitorToggleOff: "İzleyiciyi Kapat",
+  exportJson: "JSON",
+  exportMd: "Markdown",
+  exportHtml: "HTML",
+  firewallLabel: "Güvenlik Duvarı",
+  scoreTrend: "son taramaya göre",
+};
+
+export function getExtraTranslations(lang: Lang): ExtraTranslations {
+  if (lang === "tr") return extraTr;
+  return extraEn;
+}
